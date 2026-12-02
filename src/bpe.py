@@ -10,7 +10,6 @@ train은 이 두 함수로 "가장 자주 붙어 나오는 pair를 새 token으�
 손으로 검산할 수 있으니, 막히면 tests/test_bpe.py의 예시를 종이에 써 보세요.
 """
 import json
-from collections import Counter
 from pathlib import Path
 
 PAD_TOKEN, UNK_TOKEN, BOS_TOKEN, EOS_TOKEN = "<pad>", "<unk>", "<bos>", "<eos>"
@@ -30,12 +29,15 @@ def get_pair_counts(ids: list[int]) -> dict[tuple[int, int], int]:
 
     힌트: zip(ids, ids[1:])를 쓰면 인접 쌍을 순회할 수 있습니다.
     """
+    counts: dict[tuple[int, int], int] = {}
     # 한 칸씩 옆으로 밀며 (앞 token, 뒤 token) 쌍을 셉니다.
     #   zip(ids, ids[1:]) : (0,1), (1,2), ... 위치의 이웃 쌍을 차례로 만듭니다.
-    #   Counter           : 같은 쌍이 나온 횟수를 세는 dict입니다.
+    #   counts.get(pair, 0) + 1 : 처음 보는 쌍은 0에서 시작해 1을 더합니다.
     # [5, 5, 5]는 겹치는 위치도 각각 세므로 (5, 5)가 2회입니다.
-    # 길이가 0이나 1이면 이웃 쌍이 없으므로 빈 결과가 됩니다.
-    return Counter(zip(ids, ids[1:]))
+    # 길이가 0이나 1이면 반복하지 않으므로 {}가 반환됩니다.
+    for pair in zip(ids, ids[1:]):
+        counts[pair] = counts.get(pair, 0) + 1
+    return counts
 
 
 def merge_pair(ids: list[int], pair: tuple[int, int], new_id: int) -> list[int]:
