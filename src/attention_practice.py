@@ -40,4 +40,23 @@ def scaled_dot_product_attention(queries, keys, values, mask=None, dropout=None)
     - softmax 축이 마지막 축이 아님             -> 행 합이 1이 아님
     - mask의 True/False를 반대로 사용           -> 미래 weight 테스트 실패
     """
-    raise NotImplementedError("scaled_dot_product_attention을 구현하세요.")
+    # 1) 각 query와 모든 key의 내적 = 관련도 점수.  (..., T, D) @ (..., D, T) -> (..., T, T)
+    #    마지막 두 축만 바꿔야 앞쪽 차원(B, H)의 개수와 상관없이 동작합니다.
+    attn_scores = queries @ keys.transpose(-2, -1)
+
+    # 2) mask가 True인 칸(미래 위치)은 softmax 전에 -inf로 채웁니다.
+    #    exp(-inf) = 0 이므로 softmax 뒤 weight가 정확히 0이 됩니다. (0을 넣으면 exp(0) = 1이 되어 오히려 참고함)
+    if mask is not None:
+        attn_scores = attn_scores.masked_fill(mask, -torch.inf)
+
+    # 3) 내적은 D가 클수록 값이 커져 softmax가 한쪽으로 쏠리므로 sqrt(D)로 나눈 뒤,
+    #    key 방향(마지막 축)으로 softmax합니다. 각 query 위치(행)의 합이 1이 됩니다.
+    head_dim = keys.shape[-1]
+    attn_weights = torch.softmax(attn_scores / head_dim ** 0.5, dim=-1)
+
+    # 4) weight로 value를 가중합합니다. dropout은 가중합에 쓰는 weight에만 적용하고,
+    #    반환하는 attn_weights는 dropout 적용 전 값(행 합 1)을 유지합니다.
+    weights_for_sum = dropout(attn_weights) if dropout is not None else attn_weights
+    context_vec = weights_for_sum @ values  # (..., T, T) @ (..., T, D) -> (..., T, D)
+
+    return context_vec, attn_weights
