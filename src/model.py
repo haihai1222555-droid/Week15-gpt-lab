@@ -37,7 +37,14 @@ class LayerNorm(nn.Module):
         - 분산은 unbiased=False (편향 분산)를 씁니다. nn.LayerNorm과 수치를 맞추기 위함입니다.
         - `return x`로 두면 shape 테스트는 통과하지만 평균/표준편차 테스트에서 잡힙니다.
         """
-        raise NotImplementedError("LayerNorm.forward를 구현하세요.")
+        # 각 token이 자기 벡터 안의 숫자(마지막 차원)만으로 평균과 분산을 구합니다.
+        # batch나 다른 token과 섞이지 않으며, keepdim=True라 (..., 1)로 남아 x에 broadcast됩니다.
+        mean = x.mean(dim=-1, keepdim=True)
+        var = x.var(dim=-1, keepdim=True, unbiased=False)  # 편향 분산 (nn.LayerNorm과 같음)
+        # 평균을 빼고 표준편차로 나눠 평균 0, 표준편차 1로 만듭니다. eps는 분산이 0일 때 0으로 나누는 것을 막습니다.
+        norm_x = (x - mean) / torch.sqrt(var + self.eps)
+        # 학습 가능한 scale(크기)과 shift(기준점)로 필요한 만큼 다시 조절합니다.
+        return self.scale * norm_x + self.shift
 
 
 class GELU(nn.Module):
@@ -57,7 +64,12 @@ class FeedForward(nn.Module):
         #
         # 각 token 벡터를 독립적으로 4배 크기로 확장하고, 비선형 변환한 뒤, 원래 크기로 줄입니다.
         # 활성화 함수를 빼면 두 Linear가 하나의 선형 변환이 되어 비선형성 테스트에서 잡힙니다.
-        raise NotImplementedError("FeedForward.__init__에서 self.layers를 정의하세요.")
+        emb_dim = cfg["emb_dim"]
+        self.layers = nn.Sequential(
+            nn.Linear(emb_dim, 4 * emb_dim),  # 확장: 다양한 특징을 계산할 공간을 4배로 넓힘
+            GELU(),                           # 비선형: 없으면 두 Linear가 하나의 선형 변환이 됨
+            nn.Linear(4 * emb_dim, emb_dim),  # 축소: 입출력 크기를 같게 해 블록을 쌓고 shortcut을 더할 수 있게 함
+        )
 
     def forward(self, x):
         return self.layers(x)
@@ -85,7 +97,21 @@ class TransformerBlock(nn.Module):
         각 경로에 들어가기 직전의 x를 shortcut으로 보관했다가 마지막에 더합니다.
         shortcut을 빼도 shape 테스트는 통과하지만 residual 테스트에서 잡힙니다.
         """
-        raise NotImplementedError("TransformerBlock.forward를 구현하세요.")
+        # 경로 1: Attention (token 사이 정보를 섞음)
+        shortcut = x                  # 이 경로에 들어가기 직전의 x를 보관
+        x = self.norm1(x)             # pre-LN: sublayer에 넣기 전에 정규화
+        x = self.att(x)
+        x = self.drop_shortcut(x)
+        x = x + shortcut              # shortcut: 원본을 그대로 더해 gradient가 우회할 길을 만듦
+
+        # 경로 2: FeedForward (각 token 안의 숫자를 독립적으로 비선형 변환)
+        shortcut = x                  # 경로 1의 결과를 새 shortcut으로 보관
+        x = self.norm2(x)
+        x = self.ff(x)
+        x = self.drop_shortcut(x)
+        x = x + shortcut
+
+        return x
 
 
 class GPTModel(nn.Module):

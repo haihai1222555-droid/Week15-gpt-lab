@@ -63,4 +63,39 @@ class MultiHeadAttention(nn.Module):
         - 결합할 때 축을 바꾼 뒤 바로 view              -> RuntimeError (memory layout 문제)
         - self.dropout을 넘기지 않음                   -> attention dropout 테스트 실패
         """
-        raise NotImplementedError("MultiHeadAttention.forward를 구현하세요.")
+        B, T, _ = x.shape
+        H, D = self.num_heads, self.head_dim  # self.d_out == H * D
+
+        # 1) 입력 token마다 W_query, W_key, W_value를 곱해 d_out칸짜리 Q, K, V를 만듭니다.
+        queries = self.W_query(x)  # (B, T, d_out)
+        keys = self.W_key(x)       # (B, T, d_out)
+        values = self.W_value(x)   # (B, T, d_out)
+
+        # 2) head 분리: 각 token의 d_out칸을 H조각(각 D칸)으로 나눕니다.
+        #    (B, T, d_out) -> (B, T, H, D) -> (B, H, T, D)
+        #    곧바로 (B, H, T, D)로 view하면 shape만 맞고 서로 다른 token의 feature가 한 head에 섞이므로,
+        #    마지막 축을 (H, D)로 나눈 뒤 head 축을 앞으로 옮깁니다.
+        queries = queries.view(B, T, H, D).transpose(1, 2)
+        keys = keys.view(B, T, H, D).transpose(1, 2)
+        values = values.view(B, T, H, D).transpose(1, 2)
+
+        # 3) causal mask: 미리 만든 context_length 크기의 행렬에서 입력 길이 T만큼 잘라 bool로 바꿉니다.
+        #    (T, T) mask가 모든 batch와 head에 똑같이 broadcast됩니다.
+        mask = self.mask.bool()[:T, :T] if causal_mask else None
+
+        # 4) Day 4 함수로 head마다 독립적으로 attention을 계산합니다. (scaling은 sqrt(D))
+        #    context_vec (B, H, T, D), attn_weights (B, H, T, T)
+        context_vec, attn_weights = scaled_dot_product_attention(
+            queries, keys, values, mask=mask, dropout=self.dropout)
+
+        # 5) head 결합: 2)의 역순. head 축을 되돌린 뒤 H조각을 옆으로 이어 붙입니다.
+        #    transpose 뒤에는 memory가 연속적이지 않아 view가 실패하므로 contiguous()를 먼저 호출합니다.
+        #    d_in이 아니라 d_out으로 합칩니다.
+        context_vec = context_vec.transpose(1, 2).contiguous().view(B, T, self.d_out)
+
+        # 6) out_proj: head별로 따로 찾은 정보를 서로 조합해 최종 d_out칸 벡터를 만듭니다.
+        context_vec = self.out_proj(context_vec)
+
+        if return_attention_weights:
+            return context_vec, attn_weights
+        return context_vec
