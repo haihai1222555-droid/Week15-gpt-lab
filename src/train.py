@@ -40,7 +40,10 @@ def calc_loss_batch(input_batch, target_batch, model, device):
              vocab_size=200이면 ln(200) ≈ 5.3. 크게 다르면 펼치는 순서를 의심하세요.
     """
     input_batch, target_batch = input_batch.to(device), target_batch.to(device)
-    raise NotImplementedError("calc_loss_batch를 구현하세요.")
+    logits = model(input_batch)  # (B, T, V)
+    # B*T개 위치가 각각 "다음 token 맞히기" 문제입니다. (B*T, V)와 (B*T,)로 펼치면 위치와 정답의 짝이 유지됩니다.
+    # cross_entropy가 내부에서 softmax를 적용하므로 logits를 그대로 넘기고, 결과는 전체 위치의 평균(scalar)입니다.
+    return torch.nn.functional.cross_entropy(logits.flatten(0, 1), target_batch.flatten())
 
 
 def calc_loss_loader(data_loader, model, device, num_batches=None):
