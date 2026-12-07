@@ -2,8 +2,8 @@
 
 코드를 길게 복사하지 말고, 구현할 때 판단한 내용과 검증 근거를 작성합니다.
 
-> 작성 현황: Day 1~6 (개념 정리, BPE, Dataset, single-head·multi-head attention, LayerNorm·FeedForward·TransformerBlock) 내용을 작성했습니다.
-> Day 7~8 구현과 Smoke·Light·Basic 실행 후 해당 항목을 채웁니다. `(작성 필요)`는 직접 채울 항목입니다.
+> 작성 현황: Day 1~7 (개념 정리, BPE, Dataset, attention, TransformerBlock, GPTModel·loss·generation, Smoke 실행) 내용을 작성했습니다.
+> Day 8 구현과 Light·Basic 실행 후 해당 항목을 채웁니다. `(작성 필요)`는 직접 채울 항목입니다.
 
 ## 0. 반·팀원
 
@@ -36,7 +36,8 @@ text
 - **Dataset:** 긴 token 목록을 길이 `max_length`의 윈도로 잘라 `input`과, 한 칸 뒤로 민 `target`을 만듭니다. 윈도 하나에 위치마다 하나씩, 총 `T`개의 "다음 token 맞히기" 문제가 들어 있습니다. 정답이 텍스트 자체에 있어 레이블이 필요 없습니다(자기 지도 학습).
 - **Embedding:** token ID는 번호표일 뿐이라 의미의 크기를 가지지 않으므로 `nn.Embedding`으로 벡터로 바꿉니다. 같은 token도 위치가 다르면 달라지도록 position embedding을 더합니다. `(B, T, C) + (T, C)`는 broadcasting으로 더합니다.
 - **Attention:** 각 token이 다른 token과의 관련도(Q·K 내적)를 계산하고, 그 비율로 V를 가중합해 문맥이 반영된 새 벡터를 만듭니다. GPT는 미래 token을 보면 정답을 미리 보는 꼴이 되므로 미래 위치를 `-inf`로 가려(causal mask) softmax 뒤 weight가 0이 되게 합니다.
-- **Block 이후 (Day 6~8 구현 후 작성):** TransformerBlock을 쌓고 `out_head`로 vocabulary 전체에 대한 logits `(B, T, V)`를 만들어 next-token loss를 계산하고 생성에 쓰며, 감성 분류는 `out_head`를 교체해 마지막 non-pad 위치의 logits `(B, 2)`를 사용합니다.
+- **GPT와 loss·생성:** TransformerBlock을 쌓고 `final_norm`과 `out_head`를 거쳐 vocabulary 전체에 대한 logits `(B, T, V)`를 만듭니다. 학습에서는 `B*T`개 위치의 next-token cross entropy 평균을 loss로 쓰고, 생성에서는 마지막 위치의 logits에서 token 하나를 골라 입력 뒤에 붙이기를 반복합니다.
+- **분류 (Day 8 구현 후 작성):** `out_head`를 교체해 마지막 non-pad 위치의 logits `(B, 2)`를 사용합니다.
 
 ---
 
@@ -76,7 +77,10 @@ text
 - **LayerNorm:** `out = scale * (x - mean) / sqrt(var + eps) + shift`입니다. batch나 다른 token이 아니라 **마지막 차원(각 token 자기 벡터)**만 보고 `dim=-1, keepdim=True`로 평균·분산을 구합니다. 분산은 `unbiased=False`(편향 분산)로 `nn.LayerNorm`과 같고, `eps`는 모든 값이 같아 분산이 0일 때 0으로 나누는 것을 막습니다. `scale`(초기 1)과 `shift`(초기 0)는 정규화 뒤 크기와 기준점을 다시 조절하는 학습 파라미터입니다.
 - **FeedForward:** `Linear(C, 4C) → GELU → Linear(4C, C)`입니다. token마다 독립적으로 확장하고 비선형 변환한 뒤 원래 크기로 줄여, 입출력 크기가 같아야 블록을 쌓고 shortcut을 더할 수 있습니다. 활성화 함수가 없으면 두 Linear가 하나의 선형 변환(`6x - 2` 꼴)이 됩니다.
 - **TransformerBlock:** pre-LN + shortcut입니다. 각 경로에 들어가기 직전의 `x`를 보관(`shortcut`)하고, `norm → sublayer → drop_shortcut`을 거친 결과에 더합니다. 경로는 attention(`norm1 → att`)과 FeedForward(`norm2 → ff`) 두 개이고, 두 번째 경로의 shortcut은 첫 경로의 결과입니다.
-- **Day 7 (구현 후 작성):** `GPTModel.forward`, `calc_loss_batch`, `generate_text_simple`
+- **GPTModel.forward:** `tok_emb(in_idx)` `(B, T, C)`에 `pos_emb(0..T-1)` `(T, C)`를 broadcasting으로 더하고 `drop_emb → trf_blocks → final_norm → out_head` 순서로 `(B, T, V)`를 만듭니다. 위치 인덱스는 입력과 같은 device에 만듭니다(GPU에서 확인). 반환값은 확률이 아니라 softmax 전 logits입니다.
+- **calc_loss_batch:** `F.cross_entropy`는 `(N, V)`와 `(N,)`을 받으므로 `logits.flatten(0, 1)`과 `target.flatten()`으로 `(B*T, V)`, `(B*T,)`로 펼칩니다. 같은 순서로 펼쳐야 위치와 정답의 짝이 유지됩니다. softmax는 함수 안에서 적용되므로 미리 적용하지 않습니다.
+- **generate_text_simple:** 뒤쪽 `context_size`개만 모델에 넣고(`pos_emb` 범위 초과 방지), 마지막 위치 logits의 argmax를 `(B, 1)`로 골라 **자르기 전의 전체 `idx`** 뒤에 붙입니다. gradient가 필요 없어 `torch.no_grad()`로 감쌉니다.
+- **학습 루프 (제공 코드):** `optimizer.zero_grad() → calc_loss_batch → loss.backward() → optimizer.step()` 순서이고, `evaluate_model`은 `model.eval()`과 `torch.no_grad()`로 평가한 뒤 `model.train()`으로 돌아갑니다.
 
 ### 2.5 분류 (`prepare_for_classification`, `last_token_logits`)
 
@@ -86,15 +90,15 @@ text
 
 ## 3. 검증 결과
 
-- 전체 테스트 결과 (`python tools/selfcheck.py --all`): Day 2~6 구간은 **58개 통과**(BPE 17, Dataset 6, single-head attention 10, multi-head attention 12, LayerNorm·FeedForward·TransformerBlock 13). Day 7~8은 미구현이므로 전체 결과는 구현 완료 후 기록합니다. (작성 필요)
-- 초기 loss와 `ln(vocab_size)` 비교: ____ vs ____ (Day 7 이후 작성)
+- 전체 테스트 결과 (`python tools/selfcheck.py --all`): Day 2~7 구간은 **73개 통과**(BPE 17, Dataset 6, single-head attention 10, multi-head attention 12, model 21, train 7). 전체 84개 중 77개 통과, 남은 실패 7개는 미구현인 Day 8입니다. 최종 결과는 Day 8 후 기록합니다. (작성 필요)
+- 초기 loss와 `ln(vocab_size)` 비교: **5.777** vs `ln(300)` = **5.704** (Smoke 설정, 무작위 token `(4, 16)`). `-log_softmax`에서 정답 위치를 직접 꺼내 평균한 값도 5.777로 일치.
 - causal mask 확인 (mask 적용 전·후 attention matrix, 미래 token 변경 실험): `T = 4` causal mask에서 첫 행이 `[1, 0, 0, 0]`, 상삼각 weight가 전부 0, nan 없음. 뒤쪽 token을 바꿔도 앞쪽 출력이 변하지 않음(single-head와 multi-head 테스트). `mask = None`이나 `causal_mask=False`이면 미래 위치에도 weight가 있음.
 - multi-head 확인: weight shape `(B, H, T, T)`, 각 행의 합 1, 배치 간 독립, `W_query`·`W_key`·`W_value`·`out_proj` 모두에 gradient 도달. `W_query = W_key = W_value = I`로 두면 head `h`가 입력의 `h`번째 feature 구간만 사용하고 `sqrt(head_dim)`으로 나눔. 뒷쪽 feature만 바꾸면 head 1의 weight는 그대로이고 head 2만 바뀜.
 - single-head attention 외부 검증: PyTorch 공식 `scaled_dot_product_attention`과 3·4·5차원 입력, mask 유무별로 비교해 최대 차이 `4e-07` 이하.
 - multi-head attention 외부 검증: 같은 가중치를 넣은 `torch.nn.MultiheadAttention`과 비교해 출력과 head별 weight의 최대 차이 `6e-08` (causal·mask 없음 모두).
 - Block 확인: LayerNorm이 `[2, 4, 6, 8]`을 `[-1.34, -0.45, 0.45, 1.34]`(평균 0, 표준편차 1)로 만들고 `nn.LayerNorm`과 같음(분산 0인 벡터 포함). FeedForward는 `32 → 128 → 32`이고 token 0을 바꿔도 나머지 위치의 출력이 그대로이며, GELU를 빼면 `f(2x) − f(0) = 2(f(x) − f(0))`가 성립해 선형이 됨. Block은 attention과 FeedForward 두 sublayer의 출력을 0으로 만들면 출력이 입력과 같고(shortcut), 손으로 쓴 pre-LN 계산과 일치하며, 미래 token을 바꿔도 과거 출력이 그대로(causal)임.
 - BPE 외부 검증: Smoke(vocab 300)와 Light(vocab 1000)를 직접 학습한 결과가 제공 vocabulary와 merge 순서·token이 모두 일치. `"aaabdaaabac"`의 merges `[(101, 101), (101, 102), (260, 261)]`, encode `[262, 104, 262, 101, 103]`이 손계산과 일치.
-- tiny-batch overfit: 초기 loss ____ -> 최종 loss ____ (____ step) (Day 7 이후 작성)
+- tiny-batch overfit: 초기 loss **5.674** -> 최종 loss **0.0030** (**200** step, `(2, 8)` batch 하나, AdamW lr 3e-3). token shift부터 loss까지 gradient가 연결되었음을 확인하는 디버깅 절차이며, 일반화 성능을 보장하지는 않습니다.
 
 ---
 
@@ -104,13 +108,13 @@ text
 
 | 규모 | vocab | context | parameter 수 | step | 실행 범위 | train loss 변화 | validation loss 변화 |
 |---|---:|---:|---:|---:|---|---|---|
-| Smoke | 300 | 32 | | | | | |
+| Smoke | 300 | 32 | 140,160 | 67 | 5천 자, 1 epoch, train 270 / val 55 sample, batch 4 | 5.784 → 4.392 | 5.804 → 4.432 |
 | Light | 1000 | 64 | | | | | |
 | Basic | 3000 | 128 | | | | | |
 
-- 실행 환경 (로컬 CPU / Colab GPU 등): 로컬 Windows, NVIDIA GeForce RTX 4060 Laptop GPU(8GB), Python 3.12.16, PyTorch 2.14.1 (CUDA 13.0). 학습 실행은 Day 7 이후.
-- loss curve: (이미지 첨부)
-- 완료한 가장 큰 규모의 생성 예시 (prompt, 생성 방식, 결과):
+- 실행 환경 (로컬 CPU / Colab GPU 등): 로컬 Windows, NVIDIA GeForce RTX 4060 Laptop GPU(8GB), Python 3.12.16, PyTorch 2.14.1 (CUDA 13.0). Smoke 학습은 GPU(cuda)에서 약 1초. loss 값은 step 0과 60의 평가 지점(`eval_iter` 3 batch)이며, 학습 후 전체 loader 기준은 train 4.369 / val 4.394.
+- loss curve: (이미지 첨부) — Smoke 곡선은 `data/loss_smoke.png`에 저장됨(`.gitignore` 대상이라 commit되지 않음).
+- 완료한 가장 큰 규모의 생성 예시 (prompt, 생성 방식, 결과): Smoke, prompt `이 영화는`, greedy 40 token(context 32 초과). 결과는 `이 영화는` 뒤에 깨진 문자(`�`)가 반복됨. vocabulary가 300이라 대부분 byte 단위 token이고 학습이 67 step뿐이라 올바른 UTF-8 byte 순서를 만들지 못한 것으로 보임. 길이 4 → 44, prompt 보존, 같은 입력에 같은 출력(greedy)임을 확인.
 - 감성 분류 실행 조건 (backbone, 데이터 수, max_length, epoch):
 - 감성 분류 loss, 관찰 정확도, 예측 예시:
 
@@ -140,6 +144,7 @@ AI 사용 자체는 감점 사유가 아닙니다. 사용 사실과 검증 과�
 | AI (Claude) | Day 4 `scaled_dot_product_attention` 구현 요청 | `내용 정리.md`에 Q·K·V, `sqrt(D)`, `-inf`, dropout을 먼저 작성 | 테스트 10개, 정리의 계산 예시와 비교, PyTorch 공식 구현과 비교 |
 | AI (Claude) | Day 5 `MultiHeadAttention.forward` 구현 요청 | `내용 정리.md`에 multi-head의 head 분리·결합과 `out_proj`를 먼저 작성 | 테스트 12개, `nn.MultiheadAttention`과 출력·weight 비교, head 분리 실험(feature 구간 변경) |
 | AI (Claude) | Day 6 `LayerNorm.forward`, `FeedForward.__init__`, `TransformerBlock.forward` 구현 요청 | `내용 정리.md`에 정규화 방향, 확장·비선형·축소, pre-LN과 shortcut을 먼저 작성 | 테스트 13개, 정리의 `[2, 4, 6, 8]` 계산과 비교, `nn.LayerNorm`과 비교, sublayer 출력 0일 때 shortcut 확인, 손으로 쓴 pre-LN과 비교 |
+| AI (Claude) | Day 7 `GPTModel.forward`, `generate_text_simple`, `calc_loss_batch` 구현과 Smoke 실행 요청 | `내용 정리.md`에 GPTModel shape 흐름, loss 펼치기와 `ln(V)`, greedy 생성 4단계를 먼저 작성 | 테스트 28개, 초기 loss와 `ln(300)` 비교, `-log_softmax` 직접 계산과 비교, tiny-batch overfit, Smoke 학습의 loss 감소, 생성 길이·결정성 확인 |
 | AI (Claude) | `내용 정리.md` 검토 요청 (오류·보완 지적) | 정리를 직접 작성 | 지적 사항을 실제 코드·테스트와 대조한 뒤 직접 수정 (예: decode 동작, input·target 설명, `AABB`의 ID) |
 
 ---
