@@ -97,7 +97,21 @@ def prepare_for_classification(model, num_classes=2):
 
     out_head를 교체하면 이 model로는 더 이상 다음 token을 생성할 수 없습니다.
     """
-    raise NotImplementedError("prepare_for_classification을 구현하세요.")
+    # 1) 모든 parameter 동결: 사전 학습한 언어 표현이 적은 분류 데이터로 전부 바뀌지 않게 합니다.
+    for param in model.parameters():
+        param.requires_grad = False
+
+    # 2) out_head 교체: (emb_dim -> vocab_size) 대신 (emb_dim -> num_classes).
+    #    새 Linear는 기본으로 학습 가능하며, model이 이미 GPU에 있어도 되도록 같은 device에 둡니다.
+    old_head = model.out_head
+    model.out_head = nn.Linear(old_head.in_features, num_classes).to(old_head.weight.device)
+
+    # 3) 출력에 가까운 마지막 TransformerBlock과 final_norm은 감성 분류에 맞게 다시 학습합니다.
+    for module in (model.trf_blocks[-1], model.final_norm):
+        for param in module.parameters():
+            param.requires_grad = True
+
+    return model
 
 
 def last_token_logits(model, input_batch, pad_token_id=0):
@@ -119,7 +133,13 @@ def last_token_logits(model, input_batch, pad_token_id=0):
         뒤쪽이 <pad>로 채워져 있으면 padding 자리를 읽게 됩니다.
         같은 문장인데 padding 길이만 달라도 결과가 바뀝니다. 테스트가 이걸 잡습니다.
     """
-    raise NotImplementedError("last_token_logits를 구현하세요.")
+    logits = model(input_batch)  # (B, T, num_classes)
+    # padding은 오른쪽에만 붙으므로 (non-pad 개수 - 1)이 마지막 유효 위치입니다.
+    # 모두 pad인 샘플은 -1이 되므로 clamp로 0을 사용합니다.
+    last = ((input_batch != pad_token_id).sum(dim=1) - 1).clamp(min=0)  # (B,)
+    # 샘플마다 서로 다른 위치를 하나씩 고릅니다. (B, num_classes)
+    batch_index = torch.arange(logits.shape[0], device=logits.device)
+    return logits[batch_index, last]
 
 
 def calc_accuracy_loader(data_loader, model, device, num_batches=None, pad_token_id=0):

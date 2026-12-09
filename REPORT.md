@@ -2,14 +2,13 @@
 
 코드를 길게 복사하지 말고, 구현할 때 판단한 내용과 검증 근거를 작성합니다.
 
-> 작성 현황: Day 1~7 (개념 정리, BPE, Dataset, attention, TransformerBlock, GPTModel·loss·generation, Smoke 실행) 내용을 작성했습니다.
-> Day 8 구현과 Light·Basic 실행 후 해당 항목을 채웁니다. `(작성 필요)`는 직접 채울 항목입니다.
+> 작성 현황: Day 1~8 구현과 Smoke·Light·Basic 실행 결과를 작성했습니다.
 
 ## 0. 반·팀원
 
 | 반 | 팀명 | 팀원 | 구현·리뷰 방식 |
 |---|---|---|---|
-| (작성 필요) | (작성 필요) | 김명준, (작성 필요) | 각자 branch(`feat/gpt/kmj`)에서 구현하고 Pull Request로 `main`에 병합 |
+| 301 | 12팀 | 국환, 김명준 | 각자 branch(`feat/gpt/kmj`)에서 구현하고 Pull Request로 `main`에 병합 |
 
 ---
 
@@ -37,7 +36,7 @@ text
 - **Embedding:** token ID는 번호표일 뿐이라 의미의 크기를 가지지 않으므로 `nn.Embedding`으로 벡터로 바꿉니다. 같은 token도 위치가 다르면 달라지도록 position embedding을 더합니다. `(B, T, C) + (T, C)`는 broadcasting으로 더합니다.
 - **Attention:** 각 token이 다른 token과의 관련도(Q·K 내적)를 계산하고, 그 비율로 V를 가중합해 문맥이 반영된 새 벡터를 만듭니다. GPT는 미래 token을 보면 정답을 미리 보는 꼴이 되므로 미래 위치를 `-inf`로 가려(causal mask) softmax 뒤 weight가 0이 되게 합니다.
 - **GPT와 loss·생성:** TransformerBlock을 쌓고 `final_norm`과 `out_head`를 거쳐 vocabulary 전체에 대한 logits `(B, T, V)`를 만듭니다. 학습에서는 `B*T`개 위치의 next-token cross entropy 평균을 loss로 쓰고, 생성에서는 마지막 위치의 logits에서 token 하나를 골라 입력 뒤에 붙이기를 반복합니다.
-- **분류 (Day 8 구현 후 작성):** `out_head`를 교체해 마지막 non-pad 위치의 logits `(B, 2)`를 사용합니다.
+- **분류:** 다음 token 예측으로 사전 학습한 backbone을 재사용합니다. `out_head`를 `Linear(C, 2)`로 교체해 `(B, T, 2)`를 만들고, 문장 전체를 본 마지막 non-pad 위치를 골라 `(B, 2)` logits와 감성 레이블로 cross entropy를 계산합니다.
 
 ---
 
@@ -84,14 +83,18 @@ text
 
 ### 2.5 분류 (`prepare_for_classification`, `last_token_logits`)
 
-(Day 8 구현 후 작성)
+- **동결과 교체:** 모든 parameter를 `requires_grad=False`로 동결한 뒤 `out_head`를 `Linear(emb_dim, 2)`로 교체합니다. `emb_dim`은 기존 `out_head.in_features`에서 얻고, 모델이 GPU에 있어도 되도록 같은 device에 둡니다.
+- **일부만 학습:** 새 `out_head`, 마지막 TransformerBlock, `final_norm`만 학습합니다. 사전 학습한 앞쪽 표현은 유지하고 출력에 가까운 부분만 분류에 맞춥니다.
+- **마지막 non-pad 위치:** causal이라 위치 `i`는 `0..i`만 보므로 문장 전체를 본 위치는 마지막 유효 token입니다. padding은 오른쪽에 붙으므로 `(non-pad 개수 - 1).clamp(min=0)`으로 샘플마다 위치를 정합니다. 모두 pad인 샘플은 위치 0입니다.
+- **`[:, -1, :]`를 쓰지 않는 이유:** pad 위치의 출력을 읽게 되어 같은 문장도 padding 길이에 따라 결과가 달라집니다. 노트북에서 마지막 non-pad 방식은 padding 길이가 달라도 같고(`True`), `[:, -1, :]`는 달라짐(`False`)을 확인했습니다.
+- **두 loss의 차이:** 사전 학습 loss는 모든 위치에서 다음 token(V개 중 하나)을, 분류 loss는 문장당 한 위치에서 감성(2개 중 하나)을 맞힙니다. 이름이 같은 `calc_loss_batch`지만 `train.py`와 `finetune.py`의 함수는 다릅니다.
 
 ---
 
 ## 3. 검증 결과
 
-- 전체 테스트 결과 (`python tools/selfcheck.py --all`): Day 2~7 구간은 **73개 통과**(BPE 17, Dataset 6, single-head attention 10, multi-head attention 12, model 21, train 7). 전체 84개 중 77개 통과, 남은 실패 7개는 미구현인 Day 8입니다. 최종 결과는 Day 8 후 기록합니다. (작성 필요)
-- 초기 loss와 `ln(vocab_size)` 비교: **5.777** vs `ln(300)` = **5.704** (Smoke 설정, 무작위 token `(4, 16)`). `-log_softmax`에서 정답 위치를 직접 꺼내 평균한 값도 5.777로 일치.
+- 전체 테스트 결과 (`python tools/selfcheck.py --all`): **84개 전부 통과**(BPE 17, Dataset 6, single-head attention 10, multi-head attention 12, model 21, train 7, finetune 11). `gpt-lab.ipynb`의 코드 셀 44개를 순서대로 실행해 오류가 없음을 확인(`RUN_BASIC = False`).
+- 초기 loss와 `ln(vocab_size)` 비교: **5.777** vs `ln(300)` = **5.704** (Smoke 설정, 무작위 token `(4, 16)`). `-log_softmax`에서 정답 위치를 직접 꺼내 평균한 값도 5.777로 일치. 노트북 셀에서는 난수 상태가 달라 6.012였고, 두 값 모두 `ln(300)` 근처.
 - causal mask 확인 (mask 적용 전·후 attention matrix, 미래 token 변경 실험): `T = 4` causal mask에서 첫 행이 `[1, 0, 0, 0]`, 상삼각 weight가 전부 0, nan 없음. 뒤쪽 token을 바꿔도 앞쪽 출력이 변하지 않음(single-head와 multi-head 테스트). `mask = None`이나 `causal_mask=False`이면 미래 위치에도 weight가 있음.
 - multi-head 확인: weight shape `(B, H, T, T)`, 각 행의 합 1, 배치 간 독립, `W_query`·`W_key`·`W_value`·`out_proj` 모두에 gradient 도달. `W_query = W_key = W_value = I`로 두면 head `h`가 입력의 `h`번째 feature 구간만 사용하고 `sqrt(head_dim)`으로 나눔. 뒷쪽 feature만 바꾸면 head 1의 weight는 그대로이고 head 2만 바뀜.
 - single-head attention 외부 검증: PyTorch 공식 `scaled_dot_product_attention`과 3·4·5차원 입력, mask 유무별로 비교해 최대 차이 `4e-07` 이하.
@@ -108,15 +111,47 @@ text
 
 | 규모 | vocab | context | parameter 수 | step | 실행 범위 | train loss 변화 | validation loss 변화 |
 |---|---:|---:|---:|---:|---|---|---|
-| Smoke | 300 | 32 | 140,160 | 67 | 5천 자, 1 epoch, train 270 / val 55 sample, batch 4 | 5.784 → 4.392 | 5.804 → 4.432 |
-| Light | 1000 | 64 | | | | | |
-| Basic | 3000 | 128 | | | | | |
+| Smoke | 300 | 32 | 140,160 | 67 | 5천 자, 1 epoch, train 270 / val 55 sample, batch 4 | 5.750 → 4.556 | 5.802 → 4.434 |
+| Light | 1000 | 64 | 660,224 | 800 | 10만 자, 5 epoch, train 1,282 / val 128 sample, batch 8, 제공 vocabulary | 7.094 → 5.459 | 7.063 → 5.632 |
+| Basic | 3000 | 128 | 2,954,112 | 784 | 약 138만 자(train 전체), 2 epoch 완료, train 6,281 / val 557 sample, batch 16, 직접 학습한 vocabulary | 8.161 → 6.741 | 8.162 → 6.805 |
 
-- 실행 환경 (로컬 CPU / Colab GPU 등): 로컬 Windows, NVIDIA GeForce RTX 4060 Laptop GPU(8GB), Python 3.12.16, PyTorch 2.14.1 (CUDA 13.0). Smoke 학습은 GPU(cuda)에서 약 1초. loss 값은 step 0과 60의 평가 지점(`eval_iter` 3 batch)이며, 학습 후 전체 loader 기준은 train 4.369 / val 4.394.
-- loss curve: (이미지 첨부) — Smoke 곡선은 `data/loss_smoke.png`에 저장됨(`.gitignore` 대상이라 commit되지 않음).
-- 완료한 가장 큰 규모의 생성 예시 (prompt, 생성 방식, 결과): Smoke, prompt `이 영화는`, greedy 40 token(context 32 초과). 결과는 `이 영화는` 뒤에 깨진 문자(`�`)가 반복됨. vocabulary가 300이라 대부분 byte 단위 token이고 학습이 67 step뿐이라 올바른 UTF-8 byte 순서를 만들지 못한 것으로 보임. 길이 4 → 44, prompt 보존, 같은 입력에 같은 출력(greedy)임을 확인.
-- 감성 분류 실행 조건 (backbone, 데이터 수, max_length, epoch):
+- 실행 환경 (로컬 CPU / Colab GPU 등): 로컬 Windows, NVIDIA GeForce RTX 4060 Laptop GPU(8GB), Python 3.12.16, PyTorch 2.14.1 (CUDA 13.0). 학습은 GPU(cuda). Light는 BPE encode 17.8초, 학습 31초. loss는 평가 지점 값(첫 step과 마지막 평가 step, Smoke 60 / Light 700 / Basic 600)이며 Smoke·Light는 노트북 실행값, Basic은 노트북의 Basic 셀 코드를 `RUN_BASIC = True`로 실행한 값.
+- Basic 소요 시간(총 약 62분): BPE vocabulary 학습 2,779초(약 46분), encode 854초(약 14분), GPU 학습 약 1분. 시간 대부분은 순수 Python BPE(CPU)이며, vocabulary는 `data/nsmc_bpe_vocab_basic.json`에 저장되어 다음부터 재사용됨.
+- Basic 학습 후 validation 전체 loader loss: 6.374 (표의 값은 마지막 평가 step 600 시점이고 학습은 784 step까지 진행).
+- 규모 간 loss 비교 주의: vocabulary 크기가 달라 초기값이 `ln(V)`(300: 5.70, 1000: 6.91, 3000: 8.01)부터 다르므로 Basic의 loss가 Light보다 크다고 더 나쁜 모델이라고 볼 수 없음. 각 규모 안에서의 감소량으로 확인함.
+- loss curve:
+
+  ![Smoke loss](docs/loss_smoke.png)
+  ![Light loss](docs/loss_light.png)
+  ![Basic loss](docs/loss_basic.png)
+
+- Smoke에서 관찰: prompt `이 영화는`의 greedy 40 token(context 32 초과, 길이 4 → 44)은 깨진 문자(`�`)가 반복됨. vocabulary가 300이라 대부분 byte 단위 token이고 학습이 짧아 올바른 UTF-8 byte 순서를 만들지 못한 것으로 보임.
+- 완료한 가장 큰 규모의 생성 예시 (prompt, 생성 방식, 결과): Basic, prompt `이 영화는`, greedy 40 token → `이 영화는 그려다~ anamintinananaintintintintintintint…`. 영문 조각이 반복됨. 2 epoch(784 step)만 학습한 모델에 greedy를 써서 같은 token 흐름에 갇힌 것으로 보임. 1 epoch 시점에는 `이 영화는가고한가 이해을 너무한가고…`처럼 한글 조사 조각이 반복되었음.
+- 비교: Light, prompt `이 영화는`, greedy 40 token → `이 영화는지 / 이다. / 이런이 없는 이야기이다... / 다... / 시는 ㅋㅋ / 한 이야기 / 정말 / 이 있어이 있다... / 이 없는건지않`. 자연스럽지는 않지만 Smoke와 달리 한글 token이 만들어짐. 학습 초기(1~2 epoch)에는 `이는이는`이 반복되다가 4 epoch 이후 다양해짐.
+- 감성 분류 실행 조건 (backbone, 데이터 수, max_length, epoch): Light backbone, train 4,000 / val 800, max_length 64, 3 epoch, batch 16, AdamW lr 5e-4. 학습 parameter 198,402 / 전체 532,482. 비교용 Smoke backbone은 train 2,000 / val 500, max_length 32, 2 epoch (50,050 / 121,090).
 - 감성 분류 loss, 관찰 정확도, 예측 예시:
+  - Light(subset 전체 재평가): loss train 0.522 / val 0.682, 정확도 train 75.05% / **val 59.13%**. val에서 다수 class만 찍으면 51.8%이므로 그보다 약간 높음. train과 val의 차이가 커서 과적합으로 보임.
+  - Smoke: loss train 0.693 / val 0.697(`ln 2` ≈ 0.693), 정확도 val 50.80%로 무작위 수준.
+  - Light 예측 예시(val 앞 5개 중 4개 정답): `이제서야 보게된 대 명작…` 긍정→긍정, `블랙 코미디가 싫어요.` 부정→부정, `개재미없다. 감독의 연출력의 한계` 부정→**긍정(오답)**.
+
+### 선택 심화 — 감성 분류 학습 데이터 수 비교
+
+**계기:** 4,000개로 학습한 분류기가 `재밌었던 영화`를 부정, `시간이 아까운 최악의 영화`를 긍정으로 판단했습니다. 코드 문제인지 데이터 부족인지 확인했습니다.
+
+**조건:** 같은 코드, 같은 Light backbone, seed 42, max_length 64, 3 epoch, batch 16, AdamW lr 5e-4에서 학습 리뷰 수만 4,000 → 20,000으로 바꿨습니다. 평가는 학습에 쓰지 않은 test 앞 2,000개(긍정 51.3%)입니다.
+
+| 항목 | 4,000개 | 20,000개 |
+|---|---|---|
+| test 2,000개 정확도 | 61.45% | **69.35%** |
+| `재밌었던 영화` (긍정 확률) | 27% (오답) | 88% |
+| `정말 재미있는 영화였다` | 50% | 93% |
+| `최고의 영화` | 67% | 80% |
+| `시간이 아까운 최악의 영화` | 92% (오답) | 9% |
+| `너무 지루하고 재미없다` | 24% | 5% |
+
+**관찰:** 데이터를 늘리자 test 정확도가 약 8%p 올랐고 위 다섯 문장이 모두 맞았습니다. 4,000개에서의 오답은 구현 오류보다 데이터 부족(과적합)의 영향으로 보입니다.
+
+**한계:** 조건별로 한 번씩만 실행했습니다. epoch를 고정했으므로 데이터와 함께 update 횟수도 늘었습니다(약 750 → 3,750 step). 평가 출력 간격이 두 실행에서 달라 batch 순서가 완전히 같지는 않습니다. 직접 고른 다섯 문장은 예시일 뿐이며, 69%이므로 여전히 약 10개 중 3개는 틀립니다. 위 규모별 실행의 수치는 노트북 설정(4,000개) 그대로입니다.
 
 ---
 
@@ -125,7 +160,7 @@ text
 | 증상 (오류 메시지) | 최소 입력 | 실제 tensor 상태·실패한 불변조건 | 원인 | 수정 후 검증 |
 |---|---|---|---|---|
 | `UnicodeEncodeError: 'cp949' codec can't encode character '—'` (`selfcheck`를 `subprocess`로 실행해 출력을 캡처할 때) | `subprocess.run([python, "tools/selfcheck.py", "--day", "1"], capture_output=True, text=True)` | tensor 문제가 아님. 출력 문자열의 em dash(`—`)가 인코딩되지 않아 returncode 1 | Windows에서 파이프로 캡처한 stdout의 기본 인코딩이 로케일(cp949)이어서 em dash를 표현하지 못함 | 코드는 두지 않고 `gpt-lab` 환경에 `PYTHONUTF8=1` 설정. 같은 입력의 returncode 0 |
-| Light BPE 학습이 93초로 과제 참고값(약 12초, Apple Silicon)보다 느림 | `BPETokenizer(vocab_size=1000).train(corpus[:100000])` | 불변조건은 유지됨: merges가 제공 vocabulary와 일치 | `merge_pair`가 위치마다 `(ids[i], ids[i+1])` tuple을 새로 만들고 쌍 세기도 느림 | tuple 없이 두 값을 따로 비교하는 방식으로 변경해 48.8초. 이후 정리의 설명에 맞춰 `get_pair_counts`를 직접 세는 반복문으로 바꿔 60.5초. 두 경우 모두 제공 vocabulary와 일치 |
+| Light BPE 학습이 93초로 과제 참고값(약 12초, Apple Silicon)보다 느림 | `BPETokenizer(vocab_size=1000).train(corpus[:100000])` | 불변조건은 유지됨: merges가 제공 vocabulary와 일치 | `merge_pair`가 위치마다 `(ids[i], ids[i+1])` tuple을 새로 만들고 쌍 세기도 느림 | tuple 없이 두 값을 따로 비교하는 방식으로 변경해 48.8초. 이후 정리의 설명에 맞춰 `get_pair_counts`를 직접 세는 반복문으로 바꿔 60.5초. 두 경우 모두 제공 vocabulary와 일치. Basic 규모에서는 vocabulary 학습 2,779초, encode 854초 |
 
 ---
 
@@ -145,6 +180,8 @@ AI 사용 자체는 감점 사유가 아닙니다. 사용 사실과 검증 과�
 | AI (Claude) | Day 5 `MultiHeadAttention.forward` 구현 요청 | `내용 정리.md`에 multi-head의 head 분리·결합과 `out_proj`를 먼저 작성 | 테스트 12개, `nn.MultiheadAttention`과 출력·weight 비교, head 분리 실험(feature 구간 변경) |
 | AI (Claude) | Day 6 `LayerNorm.forward`, `FeedForward.__init__`, `TransformerBlock.forward` 구현 요청 | `내용 정리.md`에 정규화 방향, 확장·비선형·축소, pre-LN과 shortcut을 먼저 작성 | 테스트 13개, 정리의 `[2, 4, 6, 8]` 계산과 비교, `nn.LayerNorm`과 비교, sublayer 출력 0일 때 shortcut 확인, 손으로 쓴 pre-LN과 비교 |
 | AI (Claude) | Day 7 `GPTModel.forward`, `generate_text_simple`, `calc_loss_batch` 구현과 Smoke 실행 요청 | `내용 정리.md`에 GPTModel shape 흐름, loss 펼치기와 `ln(V)`, greedy 생성 4단계를 먼저 작성 | 테스트 28개, 초기 loss와 `ln(300)` 비교, `-log_softmax` 직접 계산과 비교, tiny-batch overfit, Smoke 학습의 loss 감소, 생성 길이·결정성 확인 |
+| AI (Claude) | Day 8 `prepare_for_classification`, `last_token_logits` 구현과 Smoke·Light 실행 요청 | `내용 정리.md`에 padding, 동결·교체·일부 학습, 마지막 유효 위치 선택을 먼저 작성 | 테스트 11개, 전체 84개, 노트북 코드 셀 전체 실행, padding 길이에 따른 결과 비교, 다수 class 기준 정확도와 비교 |
+| AI (Claude) | `재밌었던 영화`가 부정으로 나오는 원인 확인 (선택 심화: 학습 데이터 수 비교) | 체험 화면에 문장을 직접 넣어 오답을 발견 | AI가 같은 코드로 4,000개와 20,000개를 학습해 test 2,000개 정확도와 예시 문장 비교 |
 | AI (Claude) | `내용 정리.md` 검토 요청 (오류·보완 지적) | 정리를 직접 작성 | 지적 사항을 실제 코드·테스트와 대조한 뒤 직접 수정 (예: decode 동작, input·target 설명, `AABB`의 ID) |
 
 ---
